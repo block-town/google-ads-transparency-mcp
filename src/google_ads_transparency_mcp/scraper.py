@@ -9,10 +9,12 @@ from __future__ import annotations
 import datetime
 import json
 import re
+import time
 from typing import Any
 
 import requests
 
+from .config import ROTATING_ROUTES, _redact, proxy_routes
 from .parser import decode_text_ad
 from .regions import REGIONS
 
@@ -32,16 +34,53 @@ HEADERS = {
 
 BASE_URL = "https://adstransparency.google.com"
 
+# Google throttles this endpoint per source IP and answers a bursty client with
+# a 429 or a redirect to /sorry/. Space requests out and back off rather than
+# hammering into a soft ban. Rotating routes exit from a new IP every request,
+# so per-IP spacing buys nothing there and the census can move at real speed.
+MIN_REQUEST_INTERVAL = 1.0
+ROTATING_REQUEST_INTERVAL = 0.25
+MAX_RETRIES = 5
+# Blocks through a rotating route mean one dirty exit IP, not a burned route —
+# retry in place this many times before advancing down the chain.
+MAX_BLOCKS_PER_ROTATING_ROUTE = 2
+
+
+class AdsTransparencyError(RuntimeError):
+    """The Ads Transparency Center returned something we could not parse."""
+
+
+class AdsTransparencyBlocked(AdsTransparencyError):
+    """Google is rate-limiting or CAPTCHA-gating this source IP.
+
+    The RPC endpoint is fine — the egress address is not. Wait the block out, or
+    route the session through another IP: requests honours HTTPS_PROXY/ALL_PROXY,
+    and the constructor takes an explicit ``proxy``.
+    """
+
 
 class GoogleAdsTransparency:
     """Client for the Google Ads Transparency Center."""
 
-    def __init__(self, region: str = "anywhere", proxy: dict[str, str] | None = None):
-        self.session = requests.Session()
-        self.session.headers.update(HEADERS)
-        if proxy:
-            self.session.proxies.update(proxy)
+    def __init__(
+        self,
+        region: str = "anywhere",
+        proxy: dict[str, str] | None = None,
+        min_interval: float = MIN_REQUEST_INTERVAL,
+    ):
+        # An explicit proxy pins a single route; otherwise walk the config
+        # chain (residential -> direct -> tunnel), advancing when a route is
+        # banned or unreachable instead of hammering a dead exit IP.
+        if proxy is not None:
+            self._routes: list[tuple[str, str | dict[str, str] | None]] = [
+                ("explicit", proxy)
+            ]
+        else:
+            self._routes = [(name, url) for name, url in proxy_routes()]
+        self._route_idx = 0
 
+        self._min_interval = min_interval
+        self._last_request = 0.0
         self._region = region
         self._region_num = 0
         self._use_region = region != "anywhere"
@@ -53,33 +92,187 @@ class GoogleAdsTransparency:
                 )
             self._region_num = REGIONS[region]["1"]
 
-        self._get_cookies()
+        self._fresh_session()
+        try:
+            self._get_cookies()
+        except AdsTransparencyError:
+            if not self._next_egress():
+                raise
 
-    def _get_cookies(self) -> None:
-        self.session.get(BASE_URL, params={"region": self._region})
+    # --- Egress routes ---
 
-    def refresh_session(self, proxy: dict[str, str] | None = None) -> None:
-        """Refresh session cookies, optionally updating the proxy."""
+    @property
+    def _route_name(self) -> str:
+        return self._routes[self._route_idx][0]
+
+    def _route_is_rotating(self) -> bool:
+        return self._route_name in ROTATING_ROUTES
+
+    def _route_proxies(self) -> dict[str, str] | None:
+        spec = self._routes[self._route_idx][1]
+        if isinstance(spec, dict):
+            return spec
+        return {"http": spec, "https": spec} if spec else None
+
+    def _route_hint(self) -> str:
+        spec = self._routes[self._route_idx][1]
+        url = spec if isinstance(spec, str) else ""
+        if not url:
+            return f" (via {self._route_name} route)"
+        return f" (via {self._route_name} route {_redact(url)})"
+
+    def _scrub(self, text: str) -> str:
+        """Keep proxy credentials out of error text — callers persist it."""
+        for _, spec in self._routes:
+            if isinstance(spec, str) and spec and "@" in spec:
+                creds = spec.partition("://")[2].rsplit("@", 1)[0]
+                text = text.replace(creds, "…")
+        return text
+
+    def _fresh_session(self) -> None:
+        # trust_env stays off so an ambient ALL_PROXY cannot silently reroute
+        # us; cookies never travel between routes — Google ties them to an IP.
         self.session = requests.Session()
         self.session.headers.update(HEADERS)
-        if proxy:
-            self.session.proxies.update(proxy)
+        self.session.trust_env = False
+        proxies = self._route_proxies()
+        if proxies:
+            self.session.proxies.update(proxies)
+        self._last_request = 0.0
+
+    def _next_egress(self) -> bool:
+        """Advance to the next usable route, cookies included. False = none left."""
+        while self._route_idx + 1 < len(self._routes):
+            self._route_idx += 1
+            self._fresh_session()
+            try:
+                self._get_cookies()
+                return True
+            except AdsTransparencyError:
+                continue
+        return False
+
+    def _get_cookies(self) -> None:
+        try:
+            resp = self.session.get(BASE_URL, params={"region": self._region})
+        except requests.exceptions.RequestException as exc:
+            raise AdsTransparencyError(
+                self._scrub(f"Could not reach {BASE_URL}{self._route_hint()}: {exc}")
+            ) from exc
+        self._raise_if_blocked(resp)
+
+    def refresh_session(self, proxy: dict[str, str] | None = None) -> None:
+        """Refresh session cookies, optionally pinning a new proxy."""
+        if proxy is not None:
+            self._routes = [("explicit", proxy)]
+            self._route_idx = 0
+        self._fresh_session()
         self._get_cookies()
+
+    # --- Request plumbing ---
+
+    def _throttle(self) -> None:
+        """Space requests out so we stop earning soft bans."""
+        interval = (
+            min(self._min_interval, ROTATING_REQUEST_INTERVAL)
+            if self._route_is_rotating()
+            else self._min_interval
+        )
+        wait = interval - (time.monotonic() - self._last_request)
+        if wait > 0:
+            time.sleep(wait)
+        self._last_request = time.monotonic()
+
+    @staticmethod
+    def _is_blocked(resp: requests.Response) -> bool:
+        if resp.status_code == 429:
+            return True
+        if "/sorry/" in resp.url:
+            return True
+        if any("/sorry/" in r.headers.get("location", "") for r in resp.history):
+            return True
+        return "recaptcha" in resp.text[:4000].lower()
+
+    def _raise_if_blocked(self, resp: requests.Response) -> None:
+        if not self._is_blocked(resp):
+            return
+        raise AdsTransparencyBlocked(
+            f"Google is blocking this source IP{self._route_hint()} (HTTP "
+            f"{resp.status_code}, CAPTCHA interstitial) on {resp.url}. The "
+            "endpoint itself is up — wait the block out or route the session "
+            "through another IP."
+        )
+
+    def _rpc(
+        self, path: str, req_body: dict[str, Any], authuser: str = ""
+    ) -> dict[str, Any]:
+        """POST one RPC and return decoded JSON, riding out blocks and dead routes.
+
+        A blocked or unreachable rotating route retries in place — the next
+        request exits from a new IP anyway. A blocked static route advances
+        down the chain instead of backing off against a ban that will outlive
+        any polite wait.
+        """
+        data = {"f.req": json.dumps(req_body)}
+        blocked_on_route = 0
+        for attempt in range(MAX_RETRIES):
+            last_attempt = attempt == MAX_RETRIES - 1
+            self._throttle()
+            try:
+                resp = self.session.post(
+                    f"{BASE_URL}{path}", params={"authuser": authuser}, data=data
+                )
+            except requests.exceptions.RequestException as exc:
+                if self._route_is_rotating() and not last_attempt:
+                    continue
+                if not last_attempt and self._next_egress():
+                    blocked_on_route = 0
+                    continue
+                raise AdsTransparencyError(
+                    self._scrub(f"Could not reach {path}{self._route_hint()}: {exc}")
+                ) from exc
+            if self._is_blocked(resp):
+                if last_attempt:
+                    self._raise_if_blocked(resp)
+                blocked_on_route += 1
+                if (
+                    self._route_is_rotating()
+                    and blocked_on_route <= MAX_BLOCKS_PER_ROTATING_ROUTE
+                ):
+                    time.sleep(1)
+                    continue
+                if self._next_egress():
+                    blocked_on_route = 0
+                    continue
+                # Single route left and it is banned: the polite wait is all
+                # that remains.
+                try:
+                    delay = float(resp.headers.get("retry-after", ""))
+                except ValueError:
+                    delay = 5 * 2**attempt
+                time.sleep(delay)
+                continue
+            try:
+                return resp.json()
+            except (requests.exceptions.JSONDecodeError, ValueError) as exc:
+                raise AdsTransparencyError(
+                    f"{path} returned HTTP {resp.status_code} with an unparseable "
+                    f"body: {resp.text[:200]!r}"
+                ) from exc
+        raise AdsTransparencyBlocked(
+            f"{path} stayed blocked after {MAX_RETRIES} tries across every route."
+        )
 
     # --- Search endpoints ---
 
     def search_suggestions(self, keyword: str) -> list[dict[str, Any]]:
         """Search for advertisers/domains matching a keyword."""
-        data = {"f.req": json.dumps({"1": keyword, "2": 10, "3": 10})}
-        resp = self.session.post(
-            f"{BASE_URL}/anji/_/rpc/SearchService/SearchSuggestions",
-            params={"authuser": "0"},
-            data=data,
+        res = self._rpc(
+            "/anji/_/rpc/SearchService/SearchSuggestions",
+            {"1": keyword, "2": 10, "3": 10},
+            authuser="0",
         )
-        try:
-            return resp.json().get("1", []) or []
-        except (requests.exceptions.JSONDecodeError, ValueError):
-            return []
+        return res.get("1", []) or []
 
     def search_advertiser_by_domain(self, domain: str) -> dict[str, Any] | None:
         """Find an advertiser by domain name.
@@ -93,15 +286,9 @@ class GoogleAdsTransparency:
             "3": {"12": {"1": domain}},
             "7": {"1": 1},
         }
-        resp = self.session.post(
-            f"{BASE_URL}/anji/_/rpc/SearchService/SearchCreatives",
-            params={"authuser": ""},
-            data={"f.req": json.dumps(req_body)},
-        )
-        try:
-            results = resp.json().get("1")
-        except (requests.exceptions.JSONDecodeError, ValueError):
-            return None
+        results = self._rpc(
+            "/anji/_/rpc/SearchService/SearchCreatives", req_body
+        ).get("1")
 
         if not results:
             return None
@@ -163,15 +350,7 @@ class GoogleAdsTransparency:
         if self._use_region:
             req_body["3"]["8"] = [self._region_num]
 
-        resp = self.session.post(
-            f"{BASE_URL}/anji/_/rpc/SearchService/SearchCreatives",
-            params={"authuser": ""},
-            data={"f.req": json.dumps(req_body)},
-        )
-        try:
-            res = resp.json()
-        except (requests.exceptions.JSONDecodeError, ValueError):
-            return []
+        res = self._rpc("/anji/_/rpc/SearchService/SearchCreatives", req_body)
 
         ads = res.get("1", [])
         ids = [ad["2"] for ad in ads if "2" in ad]
@@ -186,19 +365,13 @@ class GoogleAdsTransparency:
 
     def get_ad_detail(self, advertiser_id: str, creative_id: str) -> dict[str, Any]:
         """Get full details for a single ad creative."""
-        data = {
-            "f.req": json.dumps(
-                {"1": advertiser_id, "2": creative_id, "5": {"1": 1}}
-            ),
-        }
-        resp = self.session.post(
-            f"{BASE_URL}/anji/_/rpc/LookupService/GetCreativeById",
-            params={"authuser": "0"},
-            data=data,
+        payload = self._rpc(
+            "/anji/_/rpc/LookupService/GetCreativeById",
+            {"1": advertiser_id, "2": creative_id, "5": {"1": 1}},
+            authuser="0",
         )
-        try:
-            ad = resp.json()["1"]
-        except (KeyError, TypeError, requests.exceptions.JSONDecodeError, ValueError):
+        ad = payload.get("1")
+        if not isinstance(ad, dict):
             return {
                 "advertiser_id": advertiser_id,
                 "creative_id": creative_id,
@@ -240,13 +413,15 @@ class GoogleAdsTransparency:
                 content.update(decoded)
         elif format_name == "image":
             content["image_url"] = link
+            content.update(self._resolve_preview(link))
         elif format_name == "video":
-            content["video_url"] = link
-            # Try to resolve actual video URL
-            resolved = self._resolve_video_url(link)
-            if resolved != link:
-                content["video_url"] = resolved
-                content["preview_url"] = link
+            content["preview_url"] = link
+            resolved = self._resolve_preview(link)
+            content.update(resolved)
+            if "video_url" not in resolved:
+                # Older creatives expose the stream directly instead of a YouTube id.
+                fallback = self._resolve_video_url(link)
+                content["video_url"] = fallback if fallback != link else link
         else:
             content["preview_url"] = link
 
@@ -304,6 +479,74 @@ class GoogleAdsTransparency:
             ads.append(detail)
         return ads
 
+    # --- Creative asset resolution ---
+
+    def _resolve_preview(self, link: str) -> dict[str, str]:
+        """Pull real asset URLs and copy out of a content.js creative preview.
+
+        Image and video creatives hand back a JavaScript renderer rather than the
+        asset. The renderer embeds what we actually want: a `simgad` image path,
+        and for video ads a `template_data` blob carrying the YouTube video_id
+        plus the on-creative copy.
+        """
+        if "content.js" not in link:
+            return {}
+        try:
+            body = self.session.get(link, timeout=20).text
+        except requests.RequestException:
+            return {}
+
+
+        assets = self._parse_preview_body(body)
+        simgad_id = assets.pop("simgad_id", "")
+        if simgad_id:
+            resolved = self._resolve_simgad(simgad_id)
+            if resolved:
+                assets["image_url"] = resolved
+        return assets
+
+    def _resolve_simgad(self, simgad_id: str) -> str:
+        """Pick the URL form that actually serves this asset.
+
+        Google files image creatives under either /simgad/<id> or
+        /archive/simgad/<id> and 404s the other one, with no way to tell which
+        from the id alone.
+        """
+        for form in ("simgad", "archive/simgad"):
+            url = f"https://tpc.googlesyndication.com/{form}/{simgad_id}"
+            try:
+                resp = self.session.head(url, timeout=15, allow_redirects=True)
+            except requests.RequestException:
+                continue
+            if resp.status_code == 200:
+                return url
+        return ""
+
+    @staticmethod
+    def _parse_preview_body(body: str) -> dict[str, str]:
+        text = re.sub(
+            r"\\+x([0-9a-fA-F]{2})", lambda m: chr(int(m.group(1), 16)), body
+        )
+        assets: dict[str, str] = {}
+
+        image = re.search(r"simgad/(\d+)", text)
+        if image:
+            assets["simgad_id"] = image.group(1)
+
+        wanted = {"video_id", "headline", "description", "body", "button_label"}
+        for key, value in re.findall(r"'([a-z_]+)':\s*'([^']*)'", text):
+            if key in wanted and value and key not in assets:
+                assets[key] = value
+
+        video_id = assets.pop("video_id", "")
+        if video_id:
+            assets["video_id"] = video_id
+            assets["video_url"] = f"https://www.youtube.com/watch?v={video_id}"
+        if "body" in assets and "description" not in assets:
+            assets["description"] = assets.pop("body")
+        assets.pop("body", None)
+        return assets
+
     # --- Internal helpers ---
 
     def _get_ad_count(self, name: str, advertiser_id: str) -> int:
@@ -320,25 +563,32 @@ class GoogleAdsTransparency:
     @staticmethod
     def _extract_ad_link(ad: dict[str, Any]) -> str:
         """Extract the ad preview/content link from the API response."""
+        creatives = ad.get("5") or []
+        if not creatives:
+            return ""
+        creative = creatives[0]
+
         try:
-            creatives = ad.get("5", [])
-            if not creatives:
-                return ""
-            creative = creatives[0]
-            if "3" in creative and "2" in creative["3"]:
-                raw = creative["3"]["2"]
-                if 'src="' in raw:
-                    return raw.split('src="')[1].split('"')[0]
-                elif "'" in raw:
-                    return raw.split("'")[1]
-                return raw
-            for key_path in [("2", "4"), ("1", "4"), ("4",)]:
-                obj = creative
-                for k in key_path:
-                    obj = obj[k]
-                return obj
+            raw = creative["3"]["2"]
         except (KeyError, IndexError, TypeError):
             pass
+        else:
+            if 'src="' in raw:
+                return raw.split('src="')[1].split('"')[0]
+            if "'" in raw:
+                return raw.split("'")[1]
+            return raw
+
+        # Each shape gets its own try — a miss on one must not abort the rest.
+        for key_path in (("1", "4"), ("2", "4"), ("4",)):
+            obj: Any = creative
+            try:
+                for k in key_path:
+                    obj = obj[k]
+            except (KeyError, IndexError, TypeError):
+                continue
+            if isinstance(obj, str) and obj:
+                return obj
         return ""
 
     def _resolve_video_url(self, link: str) -> str:

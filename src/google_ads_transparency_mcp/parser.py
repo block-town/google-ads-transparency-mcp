@@ -1,17 +1,21 @@
 """Decode text ad content from Google Ads Transparency iframe preview URLs.
 
-Google encodes search/text ad creatives as base64 in the `ad=` parameter of iframe
-src URLs like:
-    https://ads-rendering-prod.corp.google.com/search?...&ad=ev0BQjZNb3N0IFRy...
+Two encodings turn up. The current one is the `overlay=` parameter on
+displayads-formats.googleusercontent.com preview URLs: urlsafe base64 wrapping a
+gzip stream wrapping protobuf, whose repeated field 9 holds {name, {value}} pairs
+with real field names (`headline`, `description`, `visurl`). That is parsed exactly.
 
-The decoded bytes contain ad copy (headline, description, destination URL) wrapped
-in a protobuf-like binary framing. This module extracts the readable fields.
+The older shape put plain base64 in an `ad=` parameter with no field names, so it
+falls back to scraping readable strings out of the bytes and assigning them by
+position. Prefer the overlay path; the heuristic is only there for stale URLs.
 """
 
 from __future__ import annotations
 
 import base64
+import gzip
 import re
+from typing import Any, Iterator
 from urllib.parse import parse_qs, urlparse
 
 
@@ -20,6 +24,10 @@ def decode_text_ad(iframe_url: str) -> dict[str, str] | None:
 
     Returns None if the URL doesn't contain decodable ad data.
     """
+    overlay = _decode_overlay(iframe_url)
+    if overlay:
+        return overlay
+
     ad_param = _extract_ad_param(iframe_url)
     if not ad_param:
         return None
@@ -30,6 +38,87 @@ def decode_text_ad(iframe_url: str) -> dict[str, str] | None:
         return None
 
     return _parse_ad_bytes(raw)
+
+
+def _decode_overlay(url: str) -> dict[str, str] | None:
+    """Decode the `overlay=` parameter: base64 -> gzip -> protobuf name/value pairs."""
+    try:
+        values = parse_qs(urlparse(url).query).get("overlay")
+        if not values:
+            return None
+        blob = values[0].lstrip("=")
+        packed = base64.urlsafe_b64decode(blob + "=" * (-len(blob) % 4))
+        fields = _overlay_fields(gzip.decompress(packed))
+    except Exception:
+        return None
+
+    if not fields:
+        return None
+
+    return {
+        "headline": fields.get("headline", ""),
+        "description": fields.get("description", ""),
+        "destination_url": fields.get("visurl", ""),
+    }
+
+
+def _read_varint(data: bytes, i: int) -> tuple[int, int]:
+    result = shift = 0
+    while i < len(data):
+        byte = data[i]
+        i += 1
+        result |= (byte & 0x7F) << shift
+        if not byte & 0x80:
+            return result, i
+        shift += 7
+    raise ValueError("truncated varint")
+
+
+def _iter_fields(data: bytes) -> Iterator[tuple[int, int, Any]]:
+    """Walk one protobuf message, yielding (field_number, wire_type, value)."""
+    i = 0
+    while i < len(data):
+        key, i = _read_varint(data, i)
+        field, wire = key >> 3, key & 0x07
+        if wire == 0:
+            value, i = _read_varint(data, i)
+            yield field, wire, value
+        elif wire == 2:
+            length, i = _read_varint(data, i)
+            if i + length > len(data):
+                raise ValueError("truncated length-delimited field")
+            yield field, wire, data[i : i + length]
+            i += length
+        elif wire == 5:
+            yield field, wire, data[i : i + 4]
+            i += 4
+        elif wire == 1:
+            yield field, wire, data[i : i + 8]
+            i += 8
+        else:
+            raise ValueError(f"unsupported wire type {wire}")
+
+
+def _overlay_fields(data: bytes) -> dict[str, str]:
+    """Pull {name: value} out of the overlay message's repeated field 9."""
+    out: dict[str, str] = {}
+    for field, wire, value in _iter_fields(data):
+        if field != 9 or wire != 2:
+            continue
+        name = text = ""
+        for inner_field, inner_wire, inner in _iter_fields(value):
+            if inner_wire != 2:
+                continue
+            if inner_field == 1:
+                name = inner.decode("utf-8", "replace")
+            elif inner_field == 2:
+                for leaf_field, leaf_wire, leaf in _iter_fields(inner):
+                    if leaf_field == 1 and leaf_wire == 2:
+                        text = leaf.decode("utf-8", "replace")
+                        break
+        if name:
+            out[name] = text
+    return out
 
 
 def _extract_ad_param(url: str) -> str | None:

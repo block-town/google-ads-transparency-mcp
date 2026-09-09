@@ -14,6 +14,8 @@ Google has no official API for their Ads Transparency Center. The only open-sour
 | `search_advertisers` | Search advertisers by keyword or company name |
 | `get_ads` | Get ads for an advertiser with decoded content |
 | `get_ad_detail` | Get full details for a specific ad creative |
+| `fetch_ad_creative` | Download one creative — the image file, or video sampled to frames |
+| `download_ad_creatives` | Bulk-download an advertiser's creatives into a folder with a manifest |
 
 ## Install
 
@@ -24,6 +26,18 @@ uvx google-ads-transparency-mcp
 # With pip
 pip install google-ads-transparency-mcp
 ```
+
+### Optional: video creatives
+
+Downloading video ads needs [`yt-dlp`](https://github.com/yt-dlp/yt-dlp) and
+[`ffmpeg`](https://ffmpeg.org/) on your `PATH`:
+
+```bash
+brew install yt-dlp ffmpeg      # macOS
+```
+
+Everything else works without them. If they are missing, only the video download
+tools fail, and they say which binary is absent.
 
 ## Configure
 
@@ -116,7 +130,94 @@ This server reverse-engineers Google's internal RPC endpoints:
 | `SearchService/SearchCreatives` | Get ad creative IDs by advertiser |
 | `LookupService/GetCreativeById` | Get individual ad details |
 
-Text/search ads have their content encoded as base64 in iframe preview URLs. The server decodes these to extract headlines, descriptions, and destination URLs.
+Text ads carry their copy in the `overlay` parameter of the creative preview
+URL: urlsafe base64 wrapping gzip wrapping protobuf, whose named fields give the
+headline, description and destination URL exactly rather than by guesswork.
+
+Image and video ads hand back a JavaScript renderer instead of an asset. The
+server fetches it and pulls out the real `simgad` image URL, or the YouTube
+video id plus the on-creative headline and button label.
+
+### Rate limiting
+
+Google throttles these endpoints per source IP and answers a bursty client with
+an HTTP 429 and a CAPTCHA interstitial. Requests are spaced out and retried with
+backoff. If your IP is already blocked the tools raise `AdsTransparencyBlocked`
+rather than returning empty results, so it is obvious what happened.
+
+An empty result never means "blocked" — that distinction is the whole point of
+the exception. If you see one, the advertiser really has no ads.
+
+Blocks are **per address, not per host**, and IPv4 and IPv6 are blocked
+separately. A machine whose IPv6 is banned will still work over IPv4, which is
+worth knowing before concluding a host is burned.
+
+## Routing Around a Blocked IP
+
+If your own IP is blocked, the scraper can borrow another machine's. Set a
+proxy for this package alone:
+
+```bash
+export GOOGLE_ADS_TRANSPARENCY_PROXY=socks5h://127.0.0.1:1080
+```
+
+The `h` matters. `socks5h` resolves DNS at the proxy; `socks5` resolves it
+locally. If a local resolver blocks ad hosts — NextDNS nulls out
+`tpc.googlesyndication.com`, where the image creatives live — only `socks5h`
+can reach them.
+
+This variable is read *instead of* the ambient `HTTP_PROXY`/`ALL_PROXY`, on
+purpose: routing an entire machine through a proxy to fix one host is both a
+privacy change and a good way to break unrelated tools.
+
+| Value | Effect |
+|-------|--------|
+| unset | Walk the route chain below, advancing when a route is blocked or unreachable |
+| a proxy URL | Use it and nothing else |
+| `direct` / `none` | Force a direct connection, skip the checks |
+
+With the variable unset the scraper tries, in order:
+
+1. **Residential** — a rotating residential proxy, if
+   `~/.config/google-ads-transparency/residential-proxy` exists. One line, the
+   full `socks5h://user:pass@host:port` URL. Every request exits from a
+   different IP, so per-IP bans never stick, and the file lives outside the
+   repo so it cannot be committed. Proxy credentials are scrubbed from error
+   text before it is returned.
+2. **Direct** — your own connection.
+3. **Tunnel** — a SOCKS relay at `127.0.0.1:1080`, if something is listening
+   there.
+
+Because an unset variable auto-detects, no MCP client registration needs to
+know about any of this, and nothing breaks when none of it is set up.
+
+### Relaying through a remote host
+
+`scripts/socks_over_ssh.py` is a local SOCKS5 proxy that relays each connection
+through an SSH **exec** channel to a host you name. It exists in that shape for
+hosts whose sshd sets `AllowTcpForwarding no`, which refuses `ssh -D`; exec
+channels are not covered by that directive, so it needs no server-side change.
+
+```bash
+python scripts/socks_over_ssh.py --ssh-target my-box          # any ~/.ssh/config alias
+curl -s --socks5-hostname 127.0.0.1:1080 https://api.ipify.org  # prints the remote IP
+```
+
+Keep it alive with whatever your OS uses (a launchd agent on macOS, a systemd
+user unit on Linux) and the scraper picks it up automatically.
+
+Security posture, since this is an unauthenticated proxy:
+
+- **Loopback only.** The script refuses to bind anything but `127.0.0.1`, so it
+  is reachable from this machine and nowhere else.
+- **No agent forwarding** (`ssh -a`), so the remote host is never handed this
+  machine's keys. Also no X11 (`-x`) and no pty (`-T`).
+- **No server-side change.** The remote sshd config is untouched.
+- **Nothing else is routed through it.** Only this package reads the variable
+  that points at it.
+
+If the tunnel is down, the tools say so rather than failing obscurely, and the
+scraper moves on to the next route.
 
 ## Use as a Python Library
 
@@ -138,13 +239,68 @@ for ad in ads:
 client_uk = GoogleAdsTransparency(region="GB")
 ```
 
+## Getting the Creatives Themselves
+
+The ad copy is only half the story. Both download tools write real files to disk
+and return their paths, so the creatives can go straight into a deck, a report,
+or a vision model.
+
+**Images are always saved at their original resolution** — the file you get back
+is the creative as it ran, nothing downscaled.
+
+**Videos are sampled into JPEG frames**, in one of two modes:
+
+| Mode | Frames | Use |
+|------|--------|-----|
+| Default | 320px wide, ~12KB each | Vision analysis — cheap enough to send a batch of them |
+| `full_quality=True` | Native resolution (e.g. 1080×1080) | Slides, decks, anything a person will look at |
+
+```python
+from google_ads_transparency_mcp.frames import download_image, extract_video_frames
+
+# Full-resolution image creative
+path = download_image(ad["content"]["image_url"], "out/", name=ad["creative_id"])
+
+# Deck-quality stills from a video ad
+result = extract_video_frames(
+    ad["content"]["video_url"], "out/", frames=4, full_quality=True
+)
+print(result["frames"])    # ['out/frame_01.jpg', ...]
+print(result["video_path"])  # the downloaded video itself
+```
+
+### Collecting a whole advertiser
+
+`download_ad_creatives` pulls a batch in one call. Each creative gets its own
+subfolder, and a `manifest.json` records every file alongside its decoded copy,
+format and last-shown date — which is what you want when assembling examples.
+
+```
+> download_ad_creatives("Buildkite", out_dir="creatives/", count=10)
+
+creatives/
+├── manifest.json
+├── CR04431036747610062849/
+│   └── CR04431036747610062849.png     # 400×400, as it ran
+└── CR01542648288744833025/
+    ├── frame_01.jpg                   # 1080×1080 stills
+    ├── frame_02.jpg
+    └── video.mp4
+```
+
+One dead creative never sinks the batch — it gets an `error` field in the
+manifest and the rest continue.
+
 ## Supported Regions
 
 Pass a two-letter country code to filter by region. Use `"anywhere"` (default) for global results. All [240+ regions](https://adstransparency.google.com/) from Google's Ads Transparency Center are supported.
 
 ## Credits
 
-Based on [GoogleAdsTransparencyScraper](https://github.com/faniAhmed/GoogleAdsTransparencyScraper) by Farhan Ahmed. Forked and fixed by [Sam Town](https://samuel.town) — domain search, image ad parsing, text ad decoding, error handling, and MCP server.
+Based on [GoogleAdsTransparencyScraper](https://github.com/faniAhmed/GoogleAdsTransparencyScraper) by Farhan Ahmed. Forked and fixed by [Sam Town](https://samuel.town) — domain search, image ad
+parsing, text ad decoding, error handling, and MCP server. Later: overlay
+protobuf decoding, creative asset resolution, video frame sampling, and rate
+limit handling.
 
 ## License
 

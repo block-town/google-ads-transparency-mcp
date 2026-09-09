@@ -1,6 +1,6 @@
 [project]
 name = "google-ads-transparency-mcp"
-version = "0.1.0"
+version = "0.2.0"
 description = "MCP server for the Google Ads Transparency Center — look up any advertiser's ads without an API key"
 readme = "README.md"
 license = "MIT"
@@ -26,8 +26,9 @@ classifiers = [
     "Topic :: Software Development :: Libraries",
 ]
 dependencies = [
-    "mcp>=1.0.0",
-    "requests>=2.31.0",
+    # mcp 2.x renamed FastMCP to MCPServer; server.py imports mcp.server.fastmcp.
+    "mcp>=1.0.0,<2",
+    "requests[socks]>=2.31.0",
 ]
 
 [project.urls]
