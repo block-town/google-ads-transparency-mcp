@@ -7,6 +7,7 @@ ad creatives, and ad details without an official API.
 from __future__ import annotations
 
 import datetime
+import html
 import json
 import re
 import time
@@ -14,12 +15,18 @@ from typing import Any
 
 import requests
 
+from .analysis import (
+    is_parent_entity,
+    looks_like_advertiser_id,
+    normalize_domain,
+    summarize_ads,
+)
 from .config import ROTATING_ROUTES, _redact, proxy_routes
 from .parser import decode_text_ad
 from .regions import REGIONS
 
 HEADERS = {
-    "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
+    "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",  # noqa: E501
     "accept-language": "en-US,en;q=0.9",
     "sec-ch-ua": '"Chromium";v="131", "Not_A Brand";v="24", "Google Chrome";v="131"',
     "sec-ch-ua-mobile": "?0",
@@ -29,10 +36,14 @@ HEADERS = {
     "sec-fetch-site": "none",
     "sec-fetch-user": "?1",
     "upgrade-insecure-requests": "1",
-    "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",  # noqa: E501
 }
 
 BASE_URL = "https://adstransparency.google.com"
+
+_DATA_P_COPY = re.compile(
+    r'data-p="%\.@\.\[1,\[&quot;(.*?)&quot;,&quot;(.*?)&quot;,&quot;(.*?)&quot;'
+)
 
 # Google throttles this endpoint per source IP and answers a bursty client with
 # a 429 or a redirect to /sorry/. Space requests out and back off rather than
@@ -411,6 +422,8 @@ class GoogleAdsTransparency:
             decoded = decode_text_ad(link)
             if decoded:
                 content.update(decoded)
+            elif "content.js" in link:
+                content.update(self._text_copy_from_renderer(link))
         elif format_name == "image":
             content["image_url"] = link
             content.update(self._resolve_preview(link))
@@ -440,36 +453,11 @@ class GoogleAdsTransparency:
 
         This is a convenience method that combines search + creative fetch + detail lookup.
         """
-        # Find advertiser
-        suggestions = self.search_suggestions(advertiser_name)
-        advertiser_id = ""
-        resolved_name = advertiser_name
-
-        for s in suggestions:
-            if "1" in s:
-                info = s["1"]
-                if info.get("1", "").lower() == advertiser_name.lower():
-                    advertiser_id = info["2"]
-                    resolved_name = info["1"]
-                    break
-            elif "2" in s:
-                domain = s["2"].get("1", "")
-                adv = self.search_advertiser_by_domain(domain)
-                if adv:
-                    advertiser_id = adv["advertiser_id"]
-                    resolved_name = adv["name"]
-                    break
-
-        # If exact match failed, take the first advertiser result
-        if not advertiser_id:
-            for s in suggestions:
-                if "1" in s:
-                    advertiser_id = s["1"]["2"]
-                    resolved_name = s["1"]["1"]
-                    break
-
-        if not advertiser_id:
+        adv = self._resolve_by_name(advertiser_name)
+        if not adv:
             return []
+        advertiser_id = adv["advertiser_id"]
+        resolved_name = adv["name"] or advertiser_name
 
         creative_ids = self.get_creative_ids(advertiser_id, count)
         ads = []
@@ -478,6 +466,151 @@ class GoogleAdsTransparency:
             detail["advertiser_name"] = resolved_name
             ads.append(detail)
         return ads
+
+    # --- Resolution + analysis ---
+
+    def _resolve_by_name(self, advertiser_name: str) -> dict[str, Any] | None:
+        """Resolve a name the way the Transparency Center's search box does.
+
+        Exact (case-insensitive) name match first, then a domain suggestion,
+        then the first advertiser suggestion. None when nothing matches.
+        """
+        suggestions = self.search_suggestions(advertiser_name)
+        for s in suggestions:
+            if "1" in s:
+                info = s["1"]
+                if info.get("1", "").lower() == advertiser_name.lower():
+                    return self._suggestion_to_advertiser(info)
+            elif "2" in s:
+                domain = s["2"].get("1", "")
+                adv = self.search_advertiser_by_domain(domain) if domain else None
+                if adv:
+                    return adv
+        for s in suggestions:
+            if "1" in s:
+                return self._suggestion_to_advertiser(s["1"])
+        return None
+
+    @staticmethod
+    def _suggestion_to_advertiser(info: dict[str, Any]) -> dict[str, Any]:
+        try:
+            ad_count = int(info["4"]["2"]["2"])
+        except (KeyError, TypeError, ValueError):
+            ad_count = 0
+        return {
+            "advertiser_id": info.get("2", ""),
+            "name": info.get("1", ""),
+            "ad_count": ad_count,
+        }
+
+    def resolve_advertiser(self, query: str) -> dict[str, Any] | None:
+        """Turn an advertiser id, a domain, or a name into {advertiser_id, name, ad_count}.
+
+        Ids pass straight through (name and ad_count unknown, left empty/0).
+        Anything with a dot and no spaces is tried as a domain first, then as
+        a name. None when nothing matches.
+        """
+        q = query.strip()
+        if not q:
+            return None
+        if looks_like_advertiser_id(q):
+            return {"advertiser_id": q, "name": "", "ad_count": 0}
+        if "." in q and " " not in q:
+            adv = self.search_advertiser_by_domain(normalize_domain(q))
+            if adv:
+                return adv
+        return self._resolve_by_name(q)
+
+    def compare_advertisers(
+        self, domains: list[str], company_names: dict[str, str] | None = None
+    ) -> list[dict[str, Any]]:
+        """Active ad count per domain, one lookup each, in input order.
+
+        Every row carries a ``status``: ``ok`` (advertiser found), ``absent``
+        (no advertiser registered for that domain, a genuine zero),
+        ``blocked`` (rate-limited; NOT a zero) or ``error``. Once every egress
+        route is blocked the remaining domains are marked ``blocked`` without
+        further requests rather than hammering a ban.
+
+        ``parent_entity`` flags rows whose advertiser name shares no token with
+        the domain. Domain search returns whoever's ads mention the domain,
+        which can be a parent company, a reseller or a stranger; do not cite
+        those counts as the domain's own. ``company_names`` maps domain -> company
+        name to sharpen that check.
+        """
+        names = {normalize_domain(k): v for k, v in (company_names or {}).items()}
+        rows: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        exhausted = False
+        for raw in domains:
+            dom = normalize_domain(raw)
+            if not dom or dom in seen:
+                continue
+            seen.add(dom)
+            if exhausted:
+                rows.append({
+                    "domain": dom, "status": "blocked",
+                    "note": "skipped: every egress route is blocked",
+                })
+                continue
+            try:
+                adv = self.search_advertiser_by_domain(dom)
+            except AdsTransparencyBlocked as exc:
+                exhausted = True
+                rows.append({"domain": dom, "status": "blocked", "note": str(exc)[:300]})
+                continue
+            except AdsTransparencyError as exc:
+                rows.append({"domain": dom, "status": "error", "note": str(exc)[:300]})
+                continue
+            if not adv:
+                rows.append({
+                    "domain": dom, "status": "absent", "ad_count": 0,
+                    "note": "no Google advertiser is registered for this domain",
+                })
+                continue
+            row: dict[str, Any] = {
+                "domain": dom,
+                "status": "ok",
+                "advertiser_id": adv["advertiser_id"],
+                "advertiser_name": adv["name"],
+                "ad_count": adv["ad_count"],
+                "parent_entity": is_parent_entity(dom, adv["name"], names.get(dom, "")),
+            }
+            if row["parent_entity"]:
+                row["note"] = (
+                    f"resolves to {adv['name']!r}, which shares no name token with "
+                    f"{dom!r}: a parent company, a reseller, or an unrelated advertiser "
+                    "whose ads mention this domain. Do not cite ad_count as this "
+                    "domain's own."
+                )
+            rows.append(row)
+        return rows
+
+    def summarize_advertiser(self, advertiser: str, sample: int = 50) -> dict[str, Any]:
+        """Format mix, copy sample and destinations for one advertiser.
+
+        ``advertiser`` may be an id, a domain or a name. ``sample`` creatives
+        are fetched (the ones the Transparency Center lists first) and
+        aggregated with :func:`summarize_ads`. Costs roughly one to two
+        requests per sampled creative.
+        """
+        adv = self.resolve_advertiser(advertiser)
+        if not adv:
+            return {
+                "status": "absent", "query": advertiser,
+                "note": "no advertiser matched this id, domain or name",
+            }
+        creative_ids = self.get_creative_ids(adv["advertiser_id"], sample)
+        ads = [self.get_ad_detail(adv["advertiser_id"], cid) for cid in creative_ids]
+        return {
+            "status": "ok",
+            "query": advertiser,
+            "advertiser_id": adv["advertiser_id"],
+            "advertiser_name": adv["name"],
+            "active_ads": adv["ad_count"],
+            "region": self._region,
+            "sample": summarize_ads(ads),
+        }
 
     # --- Creative asset resolution ---
 
@@ -505,6 +638,19 @@ class GoogleAdsTransparency:
                 assets["image_url"] = resolved
         return assets
 
+    def _text_copy_from_renderer(self, link: str) -> dict[str, str]:
+        """Copy for a text ad whose preview is a content.js renderer, not an overlay."""
+        try:
+            body = self.session.get(link, timeout=20).text
+        except requests.RequestException:
+            return {}
+        parsed = self._parse_preview_body(body)
+        return {
+            k: parsed[k]
+            for k in ("headline", "description", "destination_url")
+            if parsed.get(k)
+        }
+
     def _resolve_simgad(self, simgad_id: str) -> str:
         """Pick the URL form that actually serves this asset.
 
@@ -528,6 +674,18 @@ class GoogleAdsTransparency:
             r"\\+x([0-9a-fA-F]{2})", lambda m: chr(int(m.group(1), 16)), body
         )
         assets: dict[str, str] = {}
+
+        # Text ads rendered through content.js carry their copy in a data-p
+        # attribute: an HTML-escaped array of [headline, description, display URL].
+        copy = _DATA_P_COPY.search(text)
+        if copy:
+            headline, description, visurl = (html.unescape(g) for g in copy.groups())
+            if headline:
+                assets["headline"] = headline
+            if description:
+                assets["description"] = description
+            if visurl:
+                assets["destination_url"] = visurl
 
         image = re.search(r"simgad/(\d+)", text)
         if image:

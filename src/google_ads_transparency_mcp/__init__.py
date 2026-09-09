@@ -1,5 +1,13 @@
 """Google Ads Transparency MCP Server — look up any advertiser's Google ads."""
 
-from .scraper import GoogleAdsTransparency
+from .analysis import is_parent_entity, normalize_domain, summarize_ads
+from .scraper import AdsTransparencyBlocked, AdsTransparencyError, GoogleAdsTransparency
 
-__all__ = ["GoogleAdsTransparency"]
+__all__ = [
+    "AdsTransparencyBlocked",
+    "AdsTransparencyError",
+    "GoogleAdsTransparency",
+    "is_parent_entity",
+    "normalize_domain",
+    "summarize_ads",
+]

@@ -1,6 +1,6 @@
 [project]
 name = "google-ads-transparency-mcp"
-version = "0.2.0"
+version = "0.3.0"
 description = "MCP server for the Google Ads Transparency Center — look up any advertiser's ads without an API key"
 readme = "README.md"
 license = "MIT"
@@ -38,6 +38,18 @@ Issues = "https://github.com/block-town/google-ads-transparency-mcp/issues"
 
 [project.scripts]
 google-ads-transparency-mcp = "google_ads_transparency_mcp.__main__:mcp.run"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.6",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "live: hits adstransparency.google.com; run with ADS_LIVE=1",
+]
 
 [build-system]
 requires = ["hatchling"]

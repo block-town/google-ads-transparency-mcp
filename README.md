@@ -14,6 +14,8 @@ Google has no official API for their Ads Transparency Center. The only open-sour
 | `search_advertisers` | Search advertisers by keyword or company name |
 | `get_ads` | Get ads for an advertiser with decoded content |
 | `get_ad_detail` | Get full details for a specific ad creative |
+| `compare_advertisers` | Active ad count per domain across a competitor set, with a status per row |
+| `advertiser_summary` | Format mix, copy sample and destination hosts for one advertiser |
 | `fetch_ad_creative` | Download one creative — the image file, or video sampled to frames |
 | `download_ad_creatives` | Bulk-download an advertiser's creatives into a folder with a manifest |
 
@@ -133,6 +135,8 @@ This server reverse-engineers Google's internal RPC endpoints:
 Text ads carry their copy in the `overlay` parameter of the creative preview
 URL: urlsafe base64 wrapping gzip wrapping protobuf, whose named fields give the
 headline, description and destination URL exactly rather than by guesswork.
+Text ads rendered through `content.js` instead carry the same triple in a
+`data-p` attribute, which is decoded too.
 
 Image and video ads hand back a JavaScript renderer instead of an asset. The
 server fetches it and pulls out the real `simgad` image URL, or the YouTube
@@ -290,6 +294,89 @@ creatives/
 
 One dead creative never sinks the batch — it gets an `error` field in the
 manifest and the rest continue.
+
+## Comparing and Summarising Advertisers
+
+Two tools turn the raw lookups into the questions people actually ask.
+
+### Who in this market is running ads, and how many?
+
+```python
+client.compare_advertisers(["nike.com", "adidas.com", "github.com"])
+```
+
+```json
+[
+  {"domain": "nike.com",   "status": "ok", "advertiser_name": "Nike Retail BV",      "ad_count": 100000, "parent_entity": false},
+  {"domain": "adidas.com", "status": "ok", "advertiser_name": "Adidas America, Inc", "ad_count": 3000,   "parent_entity": false},
+  {"domain": "github.com", "status": "ok", "advertiser_name": "TRENT SLADE",         "ad_count": 1000,   "parent_entity": true,
+   "note": "resolves to 'TRENT SLADE', which shares no name token with 'github.com': ... Do not cite ad_count as this domain's own."}
+]
+```
+
+Every row carries a `status`, and the distinction matters:
+
+| Status | Meaning |
+|--------|---------|
+| `ok` | An advertiser was found; `ad_count` is Google's active-ads figure |
+| `absent` | No advertiser is registered for that domain. **A genuine zero.** |
+| `blocked` | Google rate-limited the lookup. **Not a zero.** Never cite it as one |
+| `error` | Anything else; the note says what |
+
+Once every egress route is blocked, the remaining domains are marked `blocked`
+without further requests rather than hammering a ban.
+
+**`parent_entity`** is the guard against the mistake that produces confidently
+wrong numbers. Domain search returns whoever's ads mention the domain, which
+can be the parent company, a reseller, or a stranger. When the advertiser name
+shares no word with the domain the row is flagged and carries a note. It is a
+heuristic: it flags, it does not filter. Pass `company_names={"gh.io": "GitHub"}`
+to sharpen the check for domains that do not contain the company name.
+
+### What does this advertiser's paid surface look like?
+
+```python
+client.summarize_advertiser("nike.com", sample=50)
+```
+
+```json
+{
+  "status": "ok", "advertiser_name": "Nike Retail BV", "active_ads": 100000,
+  "sample": {
+    "sampled": 50,
+    "by_format": {"image": 41, "text": 6, "video": 3},
+    "format_share": {"image": 0.82, "text": 0.12, "video": 0.06},
+    "last_shown": {"earliest": "2026-08-30", "latest": "2026-09-09"},
+    "headlines": ["..."], "descriptions": ["..."], "cta_labels": [{"label": "Shop now", "count": 4}],
+    "destination_hosts": [{"host": "nike.com", "count": 6}],
+    "with_video": 3, "with_image": 41
+  }
+}
+```
+
+`advertiser` may be an id (`AR...`), a domain, or a name. The sample is the
+creatives the Transparency Center lists first, and costs roughly one to two
+requests per creative. The summary is pure aggregation: it tells you the mix,
+and leaves the reading of it (brand display heavy, no search presence, and so
+on) to you or the model calling the tool.
+
+The aggregation itself is importable and offline, so it works on ads you have
+already fetched:
+
+```python
+from google_ads_transparency_mcp import summarize_ads, is_parent_entity
+
+summary = summarize_ads(ads)            # ads = a list from get_ads / get_ad_detail
+is_parent_entity("github.com", "Microsoft Corporation")   # True
+```
+
+## Development
+
+```bash
+uv sync --all-groups
+uv run ruff check src tests
+uv run pytest -q                 # offline; ADS_LIVE=1 adds one live round-trip
+```
 
 ## Supported Regions
 

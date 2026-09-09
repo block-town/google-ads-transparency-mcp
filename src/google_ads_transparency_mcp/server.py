@@ -20,7 +20,8 @@ mcp = FastMCP(
     "Google Ads Transparency",
     instructions=(
         "Look up any advertiser's Google ads — search by domain or keyword, "
-        "retrieve ad creatives, and decode text ad content. "
+        "retrieve ad creatives, decode text ad content, compare active ad "
+        "counts across competitors and summarise an advertiser's format mix. "
         "No API key required."
     ),
 )
@@ -95,6 +96,54 @@ def get_ad_detail(advertiser_id: str, creative_id: str) -> dict:
         on-creative headline and button_label.
     """
     return _get_client().get_ad_detail(advertiser_id, creative_id)
+
+
+@mcp.tool()
+def compare_advertisers(domains: list[str]) -> list[dict]:
+    """Compare active Google ad counts across a set of domains, one row each.
+
+    The competitor paid-surface question in one call: who is running ads, and
+    how many. Rows come back in input order; sort by ad_count yourself.
+
+    Every row has a status. "ok" means an advertiser was found; "absent" means
+    no advertiser is registered for that domain and IS a genuine zero;
+    "blocked" means Google rate-limited the lookup and is NOT a zero; "error"
+    is anything else. Rows flagged parent_entity resolved to a differently
+    named advertiser (a parent company, a reseller, or a stranger whose ads
+    mention the domain) — never cite those counts as the domain's own.
+
+    Args:
+        domains: Up to 50 domains or URLs (e.g. ["nike.com", "adidas.com"]).
+
+    Returns:
+        [{domain, status, advertiser_id, advertiser_name, ad_count,
+          parent_entity, note}, ...]
+    """
+    return _get_client().compare_advertisers(domains[:50])
+
+
+@mcp.tool()
+def advertiser_summary(advertiser: str, sample: int = 50) -> dict:
+    """Summarise one advertiser: format mix, copy sample, destinations.
+
+    Fetches a sample of the advertiser's creatives and aggregates them:
+    counts and share by format (text/image/video), the last-shown date range,
+    de-duplicated headlines, descriptions and CTA labels, and the hosts the
+    ads send people to. Pure aggregation — read strategy into it yourself.
+
+    Args:
+        advertiser: An advertiser id ("AR..."), a domain ("nike.com") or a
+            name ("Nike Retail BV").
+        sample: Creatives to sample (default 50, max 100). Roughly one to two
+            requests per creative.
+
+    Returns:
+        {status, advertiser_id, advertiser_name, active_ads, region, sample:
+         {sampled, by_format, format_share, last_shown, headlines,
+          descriptions, cta_labels, destination_hosts, with_video, with_image}}
+    """
+    sample = max(1, min(sample, 100))
+    return _get_client().summarize_advertiser(advertiser, sample)
 
 
 @mcp.tool()

@@ -18,8 +18,9 @@ Resolution order:
      exits from a different household IP, so per-IP bans cannot stick. First
      because it is the only route that cannot be burned.
    - **direct** — the machine's own connection. Free, but one static IP.
-   - **tunnel** — a SOCKS relay to a remote host (see scripts/socks_over_ssh.py),
-     if something is listening on the default tunnel address. Last resort: its exit is one static datacenter
+   - **tunnel** — a SOCKS relay to a remote host (see
+     scripts/socks_over_ssh.py), if something is listening on the default
+     tunnel address. Last resort: its exit is one static datacenter
      IP, the most bannable address class there is (both its v4 and v6 have
      been banned before).
 
